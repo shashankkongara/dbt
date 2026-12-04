@@ -1,0 +1,7 @@
+kind: Fixes
+body: Fix unit test failure output reporting the total number of diff rows instead of the number of rows that differ
+time: 2026-12-04T07:26:56.87327691-05:00
+custom:
+    author: shashankkongara
+    issue: "17418"
+    project: dbt-core

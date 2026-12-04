@@ -82,6 +82,8 @@ pub struct CompareRecordBatchResult {
     pub expected_rows: usize,
     pub diff_batch: RecordBatch,
     pub has_differences: bool,
+    /// Number of aligned rows that differ, including rows present on only one side.
+    pub diff_rows: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1612,8 +1614,8 @@ pub fn materialize_unit_test_fast_pass(
         diff_batch,
         actual_rows,
         expected_rows,
+        diff_rows: diff_num_rows,
     } = compare_record_batches(table.original_record_batch().as_ref())?;
-    let diff_num_rows = diff_batch.num_rows();
 
     Ok((
         !has_differences,
@@ -1992,6 +1994,7 @@ pub fn compare_record_batches_with_json_columns(
             expected_rows: 0,
             diff_batch: batch.clone(),
             has_differences: false,
+            diff_rows: 0,
         });
     }
 
@@ -2096,6 +2099,7 @@ pub fn compare_record_batches_with_json_columns(
     let mut new_columns: Vec<ArrayRef> = vec![];
     let mut new_fields: Vec<Field> = vec![];
     let mut has_differences = actual_rows.len() != expected_rows.len();
+    let mut differing_rows = vec![false; actual_rows.len().max(expected_rows.len())];
 
     for (col_index, field) in schema.fields().iter().enumerate() {
         if col_index == label_col_index {
@@ -2115,7 +2119,8 @@ pub fn compare_record_batches_with_json_columns(
         let diffs: Vec<String> = actual_rows
             .iter()
             .zip_longest(expected_rows.iter())
-            .map(|pair| match pair {
+            .enumerate()
+            .map(|(row, pair)| match pair {
                 EitherOrBoth::Both(a, e) => {
                     // JSON object key order is not meaningful. Other columns
                     // use native equality or the canonical fallback, independent
@@ -2137,6 +2142,7 @@ pub fn compare_record_batches_with_json_columns(
                         Ok(expected_val)
                     } else {
                         has_differences = true;
+                        differing_rows[row] = true;
                         let actual_val =
                             value_as_string(col, *a, data_type, &formatters[col_index])?;
                         Ok(format!("{expected_val} -> {actual_val}"))
@@ -2145,11 +2151,13 @@ pub fn compare_record_batches_with_json_columns(
                 EitherOrBoth::Left(a) => {
                     let actual_val = value_as_string(col, *a, data_type, &formatters[col_index])?;
                     has_differences = true;
+                    differing_rows[row] = true;
                     Ok(format!("∅ -> {actual_val}"))
                 }
                 EitherOrBoth::Right(e) => {
                     let expected_val = value_as_string(col, *e, data_type, &formatters[col_index])?;
                     has_differences = true;
+                    differing_rows[row] = true;
                     Ok(format!("{expected_val} -> ∅"))
                 }
             })
@@ -2185,6 +2193,10 @@ pub fn compare_record_batches_with_json_columns(
         expected_rows: expected_rows.len(),
         diff_batch,
         has_differences,
+        diff_rows: differing_rows
+            .into_iter()
+            .filter(|differs| *differs)
+            .count(),
     })
 }
 
@@ -3187,6 +3199,26 @@ mod compare_record_batches_tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn diff_rows_counts_only_rows_that_differ() {
+        let rows = |v: &[&'static str]| v.iter().map(|s| Some(*s)).collect::<Vec<_>>();
+        for (expected, actual, diff_rows) in [
+            (vec!["a", "b", "c"], vec!["a", "b", "c"], 0),
+            (vec!["a", "b", "c"], vec!["a", "b", "x"], 1),
+            (vec!["a", "b", "c"], vec!["a", "x", "y"], 2),
+            (vec!["a", "b"], vec!["a", "b", "c"], 1),
+            (vec!["a", "b", "c"], vec!["a", "b"], 1),
+        ] {
+            let batch = json_rows_batch(&rows(&expected), &rows(&actual));
+            let result = compare_record_batches(&batch).unwrap();
+            assert_eq!(
+                result.diff_rows, diff_rows,
+                "expected {expected:?}, actual {actual:?}"
+            );
+            assert_eq!(result.has_differences, diff_rows > 0);
+        }
     }
 
     #[test]
